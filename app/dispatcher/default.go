@@ -328,6 +328,53 @@ func refuseQuarantined(ctx context.Context, link *transport.Link, content *sessi
 		target.Address.Family().IsIP(), int(target.Port), protocol, target.String(), closer)
 }
 
+// observeTorrentScore hands one new connection to torrentguard.ObserveConn
+// (Marzban patch): the target the client asked for, the sniffed domain and
+// protocol.
+func observeTorrentScore(ctx context.Context, ob *session.Outbound) {
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || inbound.User == nil || inbound.User.Email == "" {
+		return
+	}
+	target := ob.OriginalTarget
+	if !target.IsValid() {
+		return
+	}
+	c := torrentguard.Conn{
+		Username: speedlimit.Username(inbound.User.Email),
+		TCP:      target.Network == net.Network_TCP,
+		Port:     int(target.Port),
+	}
+	if inbound.Source.IsValid() {
+		c.SourceIP = inbound.Source.Address.String()
+	}
+	if target.Address.Family().IsIP() {
+		c.IP = target.Address.String()
+	} else {
+		c.Domain = target.Address.Domain()
+	}
+	if c.Domain == "" {
+		for _, t := range []net.Destination{ob.RouteTarget, ob.Target} {
+			if t.IsValid() && t.Address.Family().IsDomain() {
+				c.Domain = t.Address.Domain()
+				break
+			}
+		}
+	}
+	content := session.ContentFromContext(ctx)
+	if content == nil || !content.SniffingRequest.Enabled || content.SniffingRequest.MetadataOnly {
+		// nothing was sniffed: an unrecognised opening proves nothing
+		if c.Domain == "" {
+			return
+		}
+	} else {
+		c.Sniffed = true
+		c.Protocol = content.Protocol
+		c.BTKind = content.Attribute(btKindAttr)
+	}
+	torrentguard.ObserveConn(c)
+}
+
 func trackOnlineIP(ctx context.Context, sm stats.Manager, email, ip string) {
 	name := "user>>>" + email + ">>>online"
 	if om, _ := sm.GetOrRegisterOnlineMap(name); om != nil {
@@ -635,6 +682,12 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 				content.Attribute(btKindAttr), destination.Address.String())
 		}
 	}
+
+	// Marzban patch: torrent score — indirect signs of an encrypted swarm
+	// (tracker domains behind TLS, MSE-shaped openings, fan-out to bare IPs
+	// on high ports), see common/torrentguard/score.go. Before the quarantine
+	// gate: refused connections are evidence too.
+	observeTorrentScore(ctx, ob)
 
 	// Marzban patch: torrent quarantine — a pair caught with a BitTorrent
 	// signature gets no connections to bare IPs on non-web ports for a while

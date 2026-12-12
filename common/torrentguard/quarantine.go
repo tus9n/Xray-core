@@ -153,15 +153,25 @@ func noteSignature(username, sourceIP, kind string) {
 		qMu.Unlock()
 		return
 	}
-	st.until = now.Add(q.dur)
 	kinds := formatKinds(st.kinds)
 	st.hits, st.kinds = nil, nil
+	victims := st.start(now, q)
+	qMu.Unlock()
+	finishQuarantine(username, sourceIP, q, victims, kinds, "signature")
+}
+
+// start opens the quarantine of a pair and collects its connections to cut;
+// called under qMu.
+func (st *quarState) start(now time.Time, q quarCfg) []*qConn {
+	st.until = now.Add(q.dur)
 	victims := make([]*qConn, 0, len(st.conns))
 	for c := range st.conns {
 		victims = append(victims, c)
 	}
-	qMu.Unlock()
+	return victims
+}
 
+func finishQuarantine(username, sourceIP string, q quarCfg, victims []*qConn, kinds, reason string) {
 	for _, c := range victims {
 		func() {
 			defer func() { _ = recover() }()
@@ -171,7 +181,35 @@ func noteSignature(username, sourceIP, kind string) {
 	errors.LogWarning(context.Background(),
 		"TORRENTGUARD_QUARANTINE user=", username, " src=", sourceIP,
 		" min=", strconv.Itoa(int(q.dur/time.Minute)), " killed=", strconv.Itoa(len(victims)),
-		" kinds=", kinds)
+		" kinds=", kinds, " reason=", reason)
+}
+
+// scoreQuarantine quarantines a pair whose torrent score reached the
+// threshold (score.go). Returns the action taken for the log line:
+// quarantine (started), extend (already quarantined) or off (quarantine
+// disabled — the score is only reported).
+func scoreQuarantine(username, sourceIP string, parts map[string]int) string {
+	q := quarantineConfig()
+	if !q.on {
+		return "off"
+	}
+	now := time.Now()
+	k := key(username, sourceIP)
+	qMu.Lock()
+	st := qStates[k]
+	if st == nil {
+		st = &quarState{}
+		qStates[k] = st
+	}
+	if now.Before(st.until) {
+		st.until = now.Add(q.dur)
+		qMu.Unlock()
+		return "extend"
+	}
+	victims := st.start(now, q)
+	qMu.Unlock()
+	finishQuarantine(username, sourceIP, q, victims, formatKinds(parts), "score")
+	return "quarantine"
 }
 
 // webProtocol: sniffed as a protocol that is not P2P — kept even in quarantine.

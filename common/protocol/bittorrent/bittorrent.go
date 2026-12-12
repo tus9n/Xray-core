@@ -10,10 +10,14 @@ import (
 )
 
 type SniffHeader struct {
-	kind string
+	kind  string
+	proto string // "" = "bittorrent"
 }
 
 func (h *SniffHeader) Protocol() string {
+	if h.proto != "" {
+		return h.proto
+	}
 	return "bittorrent"
 }
 

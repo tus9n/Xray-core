@@ -63,6 +63,22 @@ type remoteConfig struct {
 	QuarantineHits       int   `json:"quarantine_hits"`
 	QuarantineWindowMin  int   `json:"quarantine_window_min"`
 	QuarantineAllowPorts []int `json:"quarantine_allow_ports"`
+
+	// Torrent score for encrypted swarms, see score.go
+	ScoreEnabled         bool     `json:"score_enabled"`
+	ScoreObserve         bool     `json:"score_observe"`
+	ScoreWindowMin       int      `json:"score_window_min"`
+	ScoreThreshold       int      `json:"score_threshold"`
+	ScoreWeightTracker   int      `json:"score_weight_tracker"`
+	ScoreWeightPattern   int      `json:"score_weight_pattern"`
+	ScorePatternCap      int      `json:"score_pattern_cap"`
+	ScoreWeightObfs      int      `json:"score_weight_obfs"`
+	ScoreWeightPeer      int      `json:"score_weight_peer"`
+	ScoreWeightUTP       int      `json:"score_weight_utp"`
+	ScoreMinPort         int      `json:"score_min_port"`
+	ScoreIgnorePorts     []int    `json:"score_ignore_ports"`
+	ScoreTrackerDomains  []string `json:"score_tracker_domains"`
+	ScoreTrackerPatterns []string `json:"score_tracker_patterns"`
 }
 
 var (
@@ -104,7 +120,9 @@ func handlePush(w http.ResponseWriter, r *http.Request) {
 	// a push same as everything else here.
 	clearEnforcementFor(exempt)
 	clearQuarantineFor(exempt)
+	clearScoreFor(exempt)
 	setQuarantineConfig(next)
+	setScoreConfig(next)
 
 	hasConfigMu.Lock()
 	hasConfig = true
@@ -119,6 +137,7 @@ func init() {
 		go sigFlusher()
 		go quarantineSweeper()
 		go refusedFlusher()
+		go scoreSweeper()
 	}
 }
 
