@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-const scoreBase = `"enabled":true,"window_sec":20,"symmetry_ratio_min":0.8,"max_unique_ips_alert":60,"max_unique_ips_enforce":1000000,"action":"throttle","quarantine_enabled":true,"quarantine_min":30,"quarantine_hits":1,"quarantine_window_min":10,"quarantine_allow_ports":[53,80,443,853]`
+const scoreBase = `"enabled":true,"window_sec":20,"symmetry_ratio_min":0.8,"max_unique_ips_alert":60,"max_unique_ips_enforce":1000000,"action":"throttle","quarantine_enabled":true,"quarantine_mode":"all","quarantine_min":30,"quarantine_hits":1,"quarantine_window_min":10,"quarantine_allow_ports":[53,80,443,853]`
 
 const scoreLists = `"score_tracker_domains":["lordtor.com","zal-2me.com","full:tracker.exact.org"],"score_tracker_patterns":["tracker","tracker#","retracker","announce","announce#","bt#","tr#"],"score_ignore_ports":[3478,5222,19302]`
 

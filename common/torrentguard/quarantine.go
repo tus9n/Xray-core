@@ -36,6 +36,16 @@ import (
 
 var defaultAllowPorts = []int{53, 80, 443, 853}
 
+// defaultTorrentPorts — the usual listening ports of torrent clients
+// (6881-6999 classic, 51413 Transmission/qBittorrent), used in targeted mode.
+var defaultTorrentPorts = func() []int {
+	out := []int{51413}
+	for p := 6881; p <= 6999; p++ {
+		out = append(out, p)
+	}
+	return out
+}()
+
 const (
 	refusedLogEvery = 30 * time.Second
 	refusedSample   = 3
@@ -69,6 +79,8 @@ type quarCfg struct {
 	need   int
 	window time.Duration
 	allow  map[int]struct{}
+	all    bool             // quarantine_mode "all": cut every bare-IP connection
+	tports map[int]struct{} // targeted mode: torrent client ports
 }
 
 var (
@@ -98,6 +110,15 @@ func setQuarantineConfig(c remoteConfig) {
 	q.allow = make(map[int]struct{}, len(ports))
 	for _, p := range ports {
 		q.allow[p] = struct{}{}
+	}
+	q.all = c.QuarantineMode == "all"
+	tp := c.QuarantineTorrentPorts
+	if len(tp) == 0 {
+		tp = defaultTorrentPorts
+	}
+	q.tports = make(map[int]struct{}, len(tp))
+	for _, p := range tp {
+		q.tports[p] = struct{}{}
 	}
 	qCfgMu.Lock()
 	qCfgVal = q
@@ -213,6 +234,19 @@ func scoreQuarantine(username, sourceIP string, parts map[string]int) string {
 }
 
 // webProtocol: sniffed as a protocol that is not P2P — kept even in quarantine.
+// swarmLike: a bare-IP connection that belongs to a torrent swarm — sniffed
+// as BitTorrent (plain handshake, uTP, DHT; routing blackholes them anyway),
+// as an encrypted BitTorrent handshake (MSE/PE, p2p-obfs), or to a usual
+// torrent client port. A torrent client opens peer connections itself and
+// speaks first, so its encrypted handshake is always seen by the sniffer.
+func swarmLike(q quarCfg, protocol string, port int) bool {
+	if strings.HasPrefix(protocol, "bittorrent") || protocol == obfsProtocol {
+		return true
+	}
+	_, ok := q.tports[port]
+	return ok
+}
+
 func webProtocol(p string) bool {
 	switch p {
 	case "tls", "http1", "http2", "quic":
@@ -282,6 +316,12 @@ func QuarantineGate(ctx context.Context, username, sourceIP string, isIP bool, p
 		return false, ctx
 	}
 	if _, ok := q.allow[port]; ok {
+		return false, ctx
+	}
+	if !q.all && !swarmLike(q, protocol, port) {
+		// targeted mode: games, calls and other apps on bare IPs keep working
+		// even when the quarantine was a mistake; never remembered, so a
+		// starting quarantine does not close them either
 		return false, ctx
 	}
 	if !Enabled() || isExempt(username) {

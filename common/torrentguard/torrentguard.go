@@ -63,6 +63,12 @@ type remoteConfig struct {
 	QuarantineHits       int   `json:"quarantine_hits"`
 	QuarantineWindowMin  int   `json:"quarantine_window_min"`
 	QuarantineAllowPorts []int `json:"quarantine_allow_ports"`
+	// "targeted" (default): during a quarantine refuse only connections that
+	// look like a swarm — sniffed BitTorrent / encrypted BitTorrent handshake
+	// (p2p-obfs) or a port from QuarantineTorrentPorts; "all": every bare-IP
+	// connection outside QuarantineAllowPorts (the old behaviour).
+	QuarantineMode         string `json:"quarantine_mode"`
+	QuarantineTorrentPorts []int  `json:"quarantine_torrent_ports"`
 
 	// Torrent score for encrypted swarms, see score.go
 	ScoreEnabled         bool     `json:"score_enabled"`

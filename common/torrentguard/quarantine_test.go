@@ -20,7 +20,7 @@ func resetQuarantine() {
 }
 
 func TestQuarantine_SignatureKillsAndRefuses(t *testing.T) {
-	pushConfig(t, `{"enabled":true,"window_sec":20,"symmetry_ratio_min":0.8,"max_unique_ips_alert":60,"max_unique_ips_enforce":1000000,"action":"throttle","quarantine_enabled":true,"quarantine_min":30,"quarantine_hits":1,"quarantine_window_min":10}`)
+	pushConfig(t, `{"enabled":true,"window_sec":20,"symmetry_ratio_min":0.8,"max_unique_ips_alert":60,"max_unique_ips_enforce":1000000,"action":"throttle","quarantine_enabled":true,"quarantine_mode":"all","quarantine_min":30,"quarantine_hits":1,"quarantine_window_min":10}`)
 	resetQuarantine()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -60,7 +60,7 @@ func TestQuarantine_SignatureKillsAndRefuses(t *testing.T) {
 }
 
 func TestQuarantine_HitsAndExempt(t *testing.T) {
-	pushConfig(t, `{"enabled":true,"window_sec":20,"symmetry_ratio_min":0.8,"max_unique_ips_alert":60,"max_unique_ips_enforce":1000000,"action":"throttle","quarantine_enabled":true,"quarantine_min":30,"quarantine_hits":2,"quarantine_window_min":10}`)
+	pushConfig(t, `{"enabled":true,"window_sec":20,"symmetry_ratio_min":0.8,"max_unique_ips_alert":60,"max_unique_ips_enforce":1000000,"action":"throttle","quarantine_enabled":true,"quarantine_mode":"all","quarantine_min":30,"quarantine_hits":2,"quarantine_window_min":10}`)
 	resetQuarantine()
 	ReportSignature("carol", "4.4.4.4", "handshake", "5.5.5.5:1")
 	if Quarantined("carol", "4.4.4.4") {
@@ -70,7 +70,7 @@ func TestQuarantine_HitsAndExempt(t *testing.T) {
 	if !Quarantined("carol", "4.4.4.4") {
 		t.Fatal("2 hits must quarantine")
 	}
-	pushConfig(t, `{"enabled":true,"window_sec":20,"symmetry_ratio_min":0.8,"max_unique_ips_alert":60,"max_unique_ips_enforce":1000000,"action":"throttle","quarantine_enabled":true,"quarantine_hits":2,"exempt_users":["carol"]}`)
+	pushConfig(t, `{"enabled":true,"window_sec":20,"symmetry_ratio_min":0.8,"max_unique_ips_alert":60,"max_unique_ips_enforce":1000000,"action":"throttle","quarantine_enabled":true,"quarantine_mode":"all","quarantine_hits":2,"exempt_users":["carol"]}`)
 	if Quarantined("carol", "4.4.4.4") {
 		t.Fatal("exempt must lift quarantine")
 	}
@@ -83,7 +83,7 @@ func TestQuarantine_OffAndForgotten(t *testing.T) {
 	if Quarantined("dave", "6.6.6.6") || gate(context.Background(), "dave", "6.6.6.6", true, 40000, "", nil) {
 		t.Fatal("quarantine off by default")
 	}
-	pushConfig(t, `{"enabled":true,"window_sec":20,"symmetry_ratio_min":0.8,"max_unique_ips_alert":60,"max_unique_ips_enforce":1000000,"action":"throttle","quarantine_enabled":true}`)
+	pushConfig(t, `{"enabled":true,"window_sec":20,"symmetry_ratio_min":0.8,"max_unique_ips_alert":60,"max_unique_ips_enforce":1000000,"action":"throttle","quarantine_enabled":true,"quarantine_mode":"all"}`)
 	ctx, cancel := context.WithCancel(context.Background())
 	gate(ctx, "erin", "8.8.4.4", true, 40000, "", func() {})
 	cancel()
@@ -101,7 +101,7 @@ type fakeConn struct{ closed atomic.Int32 }
 func (c *fakeConn) Close() error { c.closed.Add(1); return nil }
 
 func TestQuarantine_ClosesAttachedConn(t *testing.T) {
-	pushConfig(t, `{"enabled":true,"window_sec":20,"symmetry_ratio_min":0.8,"max_unique_ips_alert":60,"max_unique_ips_enforce":1000000,"action":"throttle","quarantine_enabled":true}`)
+	pushConfig(t, `{"enabled":true,"window_sec":20,"symmetry_ratio_min":0.8,"max_unique_ips_alert":60,"max_unique_ips_enforce":1000000,"action":"throttle","quarantine_enabled":true,"quarantine_mode":"all"}`)
 	resetQuarantine()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -120,7 +120,7 @@ func TestQuarantine_ClosesAttachedConn(t *testing.T) {
 }
 
 func TestQuarantine_RefusedLine(t *testing.T) {
-	pushConfig(t, `{"enabled":true,"window_sec":20,"symmetry_ratio_min":0.8,"max_unique_ips_alert":60,"max_unique_ips_enforce":1000000,"action":"throttle","quarantine_enabled":true,"quarantine_min":30}`)
+	pushConfig(t, `{"enabled":true,"window_sec":20,"symmetry_ratio_min":0.8,"max_unique_ips_alert":60,"max_unique_ips_enforce":1000000,"action":"throttle","quarantine_enabled":true,"quarantine_mode":"all","quarantine_min":30}`)
 	resetQuarantine()
 	ReportSignature("gina", "1.2.3.5", "dht", "5.6.7.8:6881")
 	ctx := context.Background()
@@ -153,5 +153,44 @@ func TestQuarantine_RefusedLine(t *testing.T) {
 	}
 	if st.refused != 0 || st.rPeers != nil || st.rSample != nil {
 		t.Fatal("take must reset pending refusals")
+	}
+}
+
+func TestQuarantine_TargetedMode(t *testing.T) {
+	pushConfig(t, `{"enabled":true,"window_sec":20,"symmetry_ratio_min":0.8,"max_unique_ips_alert":60,"max_unique_ips_enforce":1000000,"action":"throttle","quarantine_enabled":true,"quarantine_min":30,"quarantine_hits":1,"quarantine_window_min":10,"quarantine_allow_ports":[53,80,443,853,5222]}`)
+	resetQuarantine()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var obfs, game, tport atomic.Int32
+	// open before the quarantine: an encrypted swarm connection, a game, a torrent port
+	gate(ctx, "dan", "1.1.1.1", true, 40000, "p2p-obfs", func() { obfs.Add(1) })
+	gate(ctx, "dan", "1.1.1.1", true, 27015, "", func() { game.Add(1) })
+	gate(ctx, "dan", "1.1.1.1", true, 6881, "", func() { tport.Add(1) })
+	ReportSignature("dan", "1.1.1.1", "dht", "3.3.3.3:6881")
+	if !Quarantined("dan", "1.1.1.1") {
+		t.Fatal("must quarantine")
+	}
+	if obfs.Load() != 1 || tport.Load() != 1 || game.Load() != 0 {
+		t.Fatalf("closed: obfs=%d torrent-port=%d game=%d", obfs.Load(), tport.Load(), game.Load())
+	}
+	for _, c := range []struct {
+		port  int
+		proto string
+		want  bool
+	}{
+		{41234, "p2p-obfs", true},
+		{41234, "bittorrent", true},
+		{6889, "", true},
+		{51413, "", true},
+		{27015, "", false},        // game
+		{50003, "", false},        // Discord voice
+		{8801, "", false},         // Zoom
+		{5222, "p2p-obfs", false}, // Telegram (allowed port even if it looks random)
+		{443, "", false},
+	} {
+		if got := gate(ctx, "dan", "1.1.1.1", true, c.port, c.proto, nil); got != c.want {
+			t.Fatalf("port %d proto %q: refused=%v want %v", c.port, c.proto, got, c.want)
+		}
 	}
 }
