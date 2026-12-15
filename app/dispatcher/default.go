@@ -665,6 +665,12 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 				accessMessage.Detour = inTag + " >> " + tag
 			}
 		}
+		// Marzban patch: routeOnly-сниффинг меняет только цель маршрутизации —
+		// в журнал адрес соединения (часто IP), домен дописываем отдельно.
+		if rt := ob.RouteTarget; rt.IsValid() && rt.Address != nil && rt.Address.Family().IsDomain() &&
+			(ob.Target.Address == nil || rt.Address.String() != ob.Target.Address.String()) {
+			accessMessage.Sniffed = rt.Address.Domain()
+		}
 		log.Record(accessMessage)
 	}
 
