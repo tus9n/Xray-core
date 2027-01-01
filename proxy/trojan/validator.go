@@ -24,7 +24,9 @@ func NewValidator(ctx context.Context) *Validator {
 // Add a trojan user, Email must be empty or unique.
 func (v *Validator) Add(u *protocol.MemoryUser) error {
 	a := u.Account.(*MemoryAccount)
-	a.Ctx, a.Cancel = context.WithCancel(v.ctx)
+	// Marzban updates a user as RemoveUser+AddUser: removal must not cut live
+	// connections (see common/userkill for deliberate kills).
+	a.Ctx, a.Cancel = v.ctx, func() {}
 	if u.Email != "" {
 		_, loaded := v.email.LoadOrStore(strings.ToLower(u.Email), u)
 		if loaded {

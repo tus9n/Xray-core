@@ -10,6 +10,7 @@ import (
 	routercommand "github.com/xtls/xray-core/app/router/command"
 	statscommand "github.com/xtls/xray-core/app/stats/command"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/dns"
@@ -30,6 +31,7 @@ import (
 	vmessoutbound "github.com/xtls/xray-core/proxy/vmess/outbound"
 	"github.com/xtls/xray-core/proxy/wireguard"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 // Creator pairs a configuration type with its constructor.
@@ -87,6 +89,21 @@ var ProxyOutbounds = map[string]ProxyOutboundCreator{
 		}
 		return wireguard.NewClient(ctx, cfg)
 	}),
+}
+
+// The panel hot-adds blocking outbounds with the message of the former blackhole
+// proxy, which upstream merged into freedom: keep accepting it.
+func init() {
+	ProxyOutbounds["xray.proxy.blackhole.Config"] = ProxyOutboundCreator{
+		NewConfig: func() proto.Message { return new(emptypb.Empty) },
+		Build: func(ctx context.Context, _ proto.Message) (proxy.Outbound, error) {
+			return freedom.New(ctx, &freedom.Config{Firewall: []*freedom.FirewallConfig{{
+				Action:   freedom.RuleAction_Block,
+				Delay:    &freedom.Range{},
+				LogLevel: log.Severity_Unknown.Enum(),
+			}}})
+		},
+	}
 }
 
 // CommandServices maps protobuf message names to gRPC service creators. Update it before creating instances.

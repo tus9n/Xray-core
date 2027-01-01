@@ -58,7 +58,9 @@ func NewValidator(ctx context.Context) *Validator {
 func (v *Validator) Add(user *protocol.MemoryUser) (err error) {
 	v.mu.Lock()
 	a := user.Account.(*MemoryAccount)
-	a.Ctx, a.Cancel = context.WithCancel(v.ctx)
+	// Marzban updates a user as RemoveUser+AddUser: removal must not cut live
+	// connections (see common/userkill for deliberate kills).
+	a.Ctx, a.Cancel = v.ctx, func() {}
 	v.users.Store(a.Auth, user)
 	if id, err := uuid.Parse(a.Auth); err == nil {
 		id[6] = 0

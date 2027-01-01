@@ -46,7 +46,9 @@ func (v *TimedUserValidator) Add(u *protocol.MemoryUser) error {
 	if !ok {
 		return errors.New("account type is incorrect")
 	}
-	account.Ctx, account.Cancel = context.WithCancel(v.ctx)
+	// Marzban updates a user as RemoveUser+AddUser: removal must not cut live
+	// connections (see common/userkill for deliberate kills).
+	account.Ctx, account.Cancel = v.ctx, func() {}
 	if !v.behaviorFused {
 		hashkdf := hmac.New(sha256.New, []byte("VMESSBSKDF"))
 		hashkdf.Write(account.ID.Bytes())

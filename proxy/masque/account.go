@@ -57,7 +57,9 @@ func (v *validator) add(ctx context.Context, user *protocol.MemoryUser) error {
 	if _, found := v.users[email]; found {
 		return errors.New("user ", user.Email, " already exists")
 	}
-	account.Ctx, account.Cancel = context.WithCancel(ctx)
+	// Marzban updates a user as RemoveUser+AddUser: removal must not cut live
+	// connections (see common/userkill for deliberate kills).
+	account.Ctx, account.Cancel = ctx, func() {}
 	v.users[email] = user
 	return nil
 }
