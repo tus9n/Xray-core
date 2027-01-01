@@ -37,11 +37,17 @@ type Sniffer struct {
 func NewSniffer(fakeDNS dns.FakeDNSEngine) *Sniffer {
 	ret := &Sniffer{
 		sniffer: []protocolSnifferWithMetadata{
+			{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffHTTPTracker(b) }, false, net.Network_TCP},
 			{func(c context.Context, b []byte) (SniffResult, error) { return http.SniffHTTP(b, c) }, false, net.Network_TCP},
 			{func(c context.Context, b []byte) (SniffResult, error) { return tls.SniffTLS(b) }, false, net.Network_TCP},
 			{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffBittorrent(b) }, false, net.Network_TCP},
+			// Marzban patch: last of the TCP sniffers — only a chunk nothing else claimed
+			{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffObfuscated(b) }, false, net.Network_TCP},
 			{func(c context.Context, b []byte) (SniffResult, error) { return quic.SniffQUIC(b) }, false, net.Network_UDP},
 			{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffUTP(b) }, false, net.Network_UDP},
+			{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffUDPTracker(b) }, false, net.Network_UDP},
+			{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffDHT(b) }, false, net.Network_UDP},
+			{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffLSD(b) }, false, net.Network_UDP},
 		},
 	}
 	if fakeDNS != nil {
@@ -129,6 +135,15 @@ func (c compositeResult) Domain() string {
 
 func (c compositeResult) ProtocolForDomainResult() string {
 	return c.domainResult.Protocol()
+}
+
+// BTKind passes the BitTorrent signature kind through a composite result
+// (Marzban patch, see btKind in default.go).
+func (c compositeResult) BTKind() string {
+	if k, ok := c.protocolResult.(interface{ BTKind() string }); ok {
+		return k.BTKind()
+	}
+	return ""
 }
 
 type SnifferResultComposite interface {

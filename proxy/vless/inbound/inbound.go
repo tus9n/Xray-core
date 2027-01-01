@@ -20,6 +20,7 @@ import (
 	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/clienthello"
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
@@ -55,6 +56,24 @@ type Handler struct {
 	ctx                    context.Context
 	fallbacks              map[string]map[string]map[string]*Fallback // or nil
 	// regexps               map[string]*regexp.Regexp       // or nil
+}
+
+// [MARZBAN] Соединение по отпечатку ClientHello — в агрегатор common/clienthello
+// (не в общий stats.Manager, см. там почему); панель читает его через
+// StatsService.QueryStats с шаблоном "clienthello>>>". Отпечаток отдают соединение
+// REALITY поверх TCP (transport/internet/reality.Conn) и поток XHTTP поверх REALITY
+// (transport/internet/splithttp.splitConn).
+func (h *Handler) countClientHello(iConn stat.Connection, email, tag string) {
+	if email == "" {
+		return
+	}
+	p, ok := iConn.(interface{ ClientHelloJA4() (string, int) })
+	if !ok {
+		return
+	}
+	if ja4, length := p.ClientHelloJA4(); ja4 != "" {
+		clienthello.Record(email, tag, ja4, length)
+	}
 }
 
 // New creates a VLESS inbound handler.
@@ -573,6 +592,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	inbound.Name = "vless"
 	inbound.User = request.User
 	inbound.VlessRoute = net.PortFromBytes(userSentID[6:8])
+	h.countClientHello(iConn, request.User.Email, inbound.Tag)
 
 	account := request.User.Account.(*vless.MemoryAccount)
 

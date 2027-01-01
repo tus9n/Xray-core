@@ -27,6 +27,9 @@ type AccessMessage struct {
 	Reason interface{}
 	Email  string
 	Detour string
+	// Marzban patch: домен, распознанный сниффингом в режиме routeOnly
+	// (адрес соединения остался IP) — в конце строки « sni: <домен>».
+	Sniffed string
 }
 
 func (m *AccessMessage) String() string {
@@ -53,6 +56,11 @@ func (m *AccessMessage) String() string {
 	if len(m.Email) > 0 {
 		builder.WriteString(" email: ")
 		builder.WriteString(m.Email)
+	}
+
+	if len(m.Sniffed) > 0 {
+		builder.WriteString(" sni: ")
+		builder.WriteString(m.Sniffed)
 	}
 
 	return builder.String()

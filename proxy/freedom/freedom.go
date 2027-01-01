@@ -25,7 +25,9 @@ import (
 	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
+	"github.com/xtls/xray-core/common/speedlimit"
 	"github.com/xtls/xray-core/common/task"
+	"github.com/xtls/xray-core/common/torrentguard"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy"
@@ -34,7 +36,7 @@ import (
 )
 
 var (
-	useSplice               atomic.Bool
+	useSpliceFlag           atomic.Bool
 	allNetworks             [8]bool
 	defaultBlockPrivateRule *Firewall
 	defaultBlockAllRule     *Firewall
@@ -58,7 +60,10 @@ func reloadEnvSettings() error {
 	case defaultFlagValue, "auto", "enable":
 		enabled = true
 	}
-	useSplice.Store(enabled)
+	// Marzban patch: the environment switch is cached here, while effective
+	// speed-limit and torrent-guard eligibility is decided per connection at
+	// the splice call site.
+	useSpliceFlag.Store(enabled)
 	return nil
 }
 
@@ -75,6 +80,12 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 		return nil, err
 	}
 	return h, nil
+}
+
+// useSplice reports whether the environment allows splice. Per-connection
+// speed-limit and torrent-guard eligibility is checked at the call site.
+func useSplice() bool {
+	return useSpliceFlag.Load()
 }
 
 func init() {
@@ -334,6 +345,24 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 		defaultRule = getDefaultRule(inbound)
 	}
 
+	// Marzban patch: torrentguard fan-out/symmetry guard, see
+	// common/torrentguard. Computed once here (used both for the drop-at-dial
+	// check below and for RecordOpen/TrackWriter/EnforceWriter further down).
+	var tgUsername, tgSourceIP string
+	if inbound != nil && inbound.User != nil {
+		tgUsername = speedlimit.Username(inbound.User.Email)
+	}
+	if inbound != nil && inbound.Source.IsValid() {
+		tgSourceIP = inbound.Source.Address.String()
+	}
+	if torrentguard.ShouldDrop(tgUsername, tgSourceIP) {
+		errors.LogInfo(ctx, "torrentguard: refusing new connection for user ", tgUsername, " src ", tgSourceIP, " (enforced)")
+		if err := buf.Copy(link.Reader, buf.Discard); err != nil {
+			return nil
+		}
+		return nil
+	}
+
 	destination := ob.Target
 	origTargetAddr := ob.OriginalTarget.Address
 	if origTargetAddr == nil {
@@ -439,7 +468,20 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 	}
 
 	defer conn.Close()
+	// Marzban patch: a torrent quarantine closes this socket (splice bypasses the pipes)
+	torrentguard.AttachConn(ctx, conn)
 	errors.LogInfo(ctx, "connection opened to ", destination, ", local endpoint ", conn.LocalAddr(), ", remote endpoint ", conn.RemoteAddr())
+
+	// Marzban patch: register this connection with torrentguard using the
+	// actually-dialed remote IP (not `destination`, which can still be an
+	// unresolved domain) — see common/torrentguard. A dialerProxy pipe has no
+	// remote IP (DestinationFromAddr panics on it), the real exit counts it.
+	var tgDestIP string
+	switch conn.RemoteAddr().(type) {
+	case *net.TCPAddr, *net.UDPAddr:
+		tgDestIP = net.DestinationFromAddr(conn.RemoteAddr()).Address.String()
+	}
+	tgHandle := torrentguard.RecordOpen(ctx, tgUsername, tgSourceIP, tgDestIP)
 
 	plcy := h.policy()
 	ctx, cancel := context.WithCancel(ctx)
@@ -474,6 +516,18 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 			}
 		}
 
+		// Marzban patch: torrentguard fan-out/symmetry tracking + enforcement,
+		// see common/torrentguard. No-op wrapping when tgHandle is nil.
+		writer = torrentguard.TrackWriter(writer, tgHandle, true)
+		writer = torrentguard.EnforceWriter(ctx, writer, tgHandle, true)
+
+		// Marzban patch: per-user upload cap, see common/speedlimit. `up:
+		// true` — this is the client->destination direction (input is
+		// link.Reader, i.e. what the inbound decoded from the client).
+		if inbound != nil && inbound.User != nil {
+			writer = speedlimit.LimitWriter(ctx, writer, inbound.User.Email, inbound.Tag, true)
+		}
+
 		if err := buf.Copy(input, writer, buf.UpdateActivity(timer)); err != nil {
 			return errors.New("failed to process request").Base(err)
 		}
@@ -483,8 +537,38 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 
 	responseDone := func() error {
 		defer timer.SetTimeout(plcy.Timeouts.UplinkOnly)
-		if destination.Network == net.Network_TCP && useSplice.Load() && proxy.IsRAWTransportWithoutSecurity(conn) { // it would be tls conn in special use case of MITM, we need to let link handle traffic
-			return proxy.CopyRawConnIfExist(ctx, conn, output, timer)
+		// Marzban patch: the writer chain of the download direction —
+		// torrentguard tracking/enforcement and the per-user speed cap. Built
+		// first so the metered splice below uses it before splicing starts.
+		limitedOutput := output
+		limitedOutput = torrentguard.TrackWriter(limitedOutput, tgHandle, false)
+		limitedOutput = torrentguard.EnforceWriter(ctx, limitedOutput, tgHandle, false)
+		if inbound != nil && inbound.User != nil {
+			limitedOutput = speedlimit.LimitWriter(ctx, limitedOutput, inbound.User.Email, inbound.Tag, false)
+			if destination.Network == net.Network_TCP {
+				capReadBuffer(conn, speedlimit.RateBytesPerSec(inbound.User.Email, inbound.Tag, false))
+			}
+		}
+		if destination.Network == net.Network_TCP && useSplice() && inbound != nil && inbound.User != nil && proxy.IsRAWTransportWithoutSecurity(conn) { // it would be tls conn in special use case of MITM, we need to let link handle traffic
+			// Splice bypasses both LimitWriter and torrentguard's byte tracking.
+			// tgHandle==nil proves the latter is inactive/exempt; the guard proves
+			// this direction is effectively unlimited under the current speed
+			// config. A later config push that limits it closes conn, forcing a reconnect and
+			// re-evaluation before a new limit can be bypassed.
+			if tgHandle == nil {
+				if guard := speedlimit.AllowFastPath(inbound.User.Email, inbound.Tag, false); guard != nil {
+					stop, ok := guard.Activate(func() { _ = conn.Close() })
+					if ok {
+						defer stop()
+						return proxy.CopyRawConnIfExist(ctx, conn, link.Writer, timer)
+					}
+				}
+			}
+			// Limited and/or torrent-tracked user: splice in metered chunks —
+			// same limiter, same accounting, kernel copy (proxy/splice_meter.go).
+			if m := newSpliceMeter(inbound.User.Email, inbound.Tag, tgHandle, output); m != nil {
+				return proxy.CopyRawConnIfExist(proxy.WithSpliceMeter(ctx, m), conn, limitedOutput, timer)
+			}
 		}
 		var reader buf.Reader
 		if destination.Network == net.Network_TCP {
@@ -492,7 +576,7 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 		} else {
 			reader = NewPacketReader(conn, h, defaultRule, UDPOverride, destination)
 		}
-		if err := buf.Copy(reader, output, buf.UpdateActivity(timer)); err != nil {
+		if err := buf.Copy(reader, limitedOutput, buf.UpdateActivity(timer)); err != nil {
 			return errors.New("failed to process response").Base(err)
 		}
 		return nil
@@ -857,3 +941,8 @@ func GenerateRandomBytes(n int64) ([]byte, error) {
 
 	return b, nil
 }
+
+// TorrentGuardUntracked implements torrentguard.Untracked (Marzban patch):
+// the dispatcher must not count connections through this outbound, see
+// common/torrentguard/deferred.go.
+func (*Handler) TorrentGuardUntracked() {}

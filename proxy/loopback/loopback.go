@@ -68,3 +68,8 @@ func New(ctx context.Context, config *Config) (*Loopback, error) {
 	l := new(Loopback)
 	return l, l.init(config, instance.Dispatcher)
 }
+
+// TorrentGuardUntracked implements torrentguard.Untracked (Marzban patch):
+// the dispatcher must not count connections through this outbound, see
+// common/torrentguard/deferred.go.
+func (*Loopback) TorrentGuardUntracked() {}

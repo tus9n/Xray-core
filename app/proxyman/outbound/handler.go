@@ -19,6 +19,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/torrentguard"
 	"github.com/xtls/xray-core/core/configpb"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
@@ -273,6 +274,13 @@ func (h *Handler) WrapStatConn(conn stat.Connection) stat.Connection {
 		}
 	}
 	return conn
+}
+
+// TorrentGuardUntracked reports whether the dispatcher must skip torrentguard
+// for this outbound (Marzban patch, see common/torrentguard/deferred.go).
+func (h *Handler) TorrentGuardUntracked() bool {
+	_, ok := h.Proxy.(torrentguard.Untracked)
+	return ok
 }
 
 // Start implements common.Runnable.

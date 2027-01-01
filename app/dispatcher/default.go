@@ -2,6 +2,9 @@ package dispatcher
 
 import (
 	"context"
+	"github.com/xtls/xray-core/common/speedlimit"
+	"github.com/xtls/xray-core/common/torrentguard"
+	"github.com/xtls/xray-core/common/userkill"
 	"strings"
 	"sync"
 	"time"
@@ -166,6 +169,13 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link) 
 		}
 	}
 
+	// Marzban patch: torrentguard for non-freedom outbounds, activated in
+	// routedDispatch — see common/torrentguard/deferred.go.
+	if tg := torrentguard.DeferredFromContext(ctx); tg != nil {
+		inboundLink.Writer = tg.Writer(inboundLink.Writer, true)
+		outboundLink.Writer = tg.Writer(outboundLink.Writer, false)
+	}
+
 	return inboundLink, outboundLink
 }
 
@@ -198,12 +208,155 @@ func WrapLink(ctx context.Context, policyManager *policy.Instance, statsManager 
 		}
 	}
 
+	// Marzban patch: torrentguard for non-freedom outbounds, activated in
+	// routedDispatch — see common/torrentguard/deferred.go. Upload is counted
+	// through the reader's counter: the reader itself must keep its type
+	// (type-asserted below and by the sniffer).
+	if tg := torrentguard.DeferredFromContext(ctx); tg != nil {
+		uplinkCounter = tg.UplinkCounter(uplinkCounter)
+		link.Writer = tg.Writer(link.Writer, false)
+	}
+
 	if reader, ok := link.Reader.(nativeReader); ok {
 		reader.SetUplinkCounter(uplinkCounter)
 	} else {
 		link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader, Counter: uplinkCounter}
 	}
 	return link
+}
+
+// withTorrentGuard attaches a torrentguard.Deferred for the inbound user, if
+// any (Marzban patch, see common/torrentguard/deferred.go).
+func withTorrentGuard(ctx context.Context) context.Context {
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || inbound.User == nil {
+		return ctx
+	}
+	var sourceIP string
+	if inbound.Source.IsValid() {
+		sourceIP = inbound.Source.Address.String()
+	}
+	return torrentguard.ContextWithDeferred(ctx,
+		torrentguard.NewDeferred(ctx, speedlimit.Username(inbound.User.Email), sourceIP))
+}
+
+// trackUserKill registers this stream of an authenticated user in
+// common/userkill so the panel can tear it down when the user is blocked
+// (Marzban patch). A user killed a moment ago is refused right here.
+const btKindAttr = "marzban.bt_kind"
+
+func setBTKind(content *session.Content, result SniffResult) {
+	if k, ok := result.(interface{ BTKind() string }); ok && k.BTKind() != "" {
+		content.SetAttribute(btKindAttr, k.BTKind())
+	}
+}
+
+func trackUserKill(ctx context.Context, links ...*buf.Link) error {
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || inbound.User == nil || inbound.User.Email == "" {
+		return nil
+	}
+	closeAll := func() {
+		if inbound.Conn != nil {
+			inbound.Conn.Close()
+		}
+		for _, l := range links {
+			common.Close(l.Writer)
+			common.Interrupt(l.Writer)
+			common.Interrupt(l.Reader)
+		}
+	}
+	src := ""
+	if inbound.Source.Address != nil {
+		src = inbound.Source.Address.String()
+	}
+	if userkill.BlockedFrom(inbound.User.Email, src) {
+		closeAll()
+		return errors.New("user ", inbound.User.Email, " was removed, connection refused")
+	}
+	userkill.TrackFrom(ctx, inbound.User.Email, src, closeAll)
+	return nil
+}
+
+// refuseQuarantined applies torrentguard.QuarantineGate to a connection about
+// to be handed to handler. The target is the one the client asked for, before
+// any sniffing override: peers are bare IPs, sites are domains or TLS/HTTP.
+func refuseQuarantined(ctx context.Context, link *buf.Link, content *session.Content) (bool, context.Context) {
+	// every outbound, freedom included (freedom is "untracked" only for the
+	// fan-out counting, which it does itself)
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || inbound.User == nil || inbound.User.Email == "" {
+		return false, ctx
+	}
+	ob := session.OutboundFromContext(ctx)
+	if ob == nil {
+		return false, ctx
+	}
+	target := ob.OriginalTarget
+	if !target.IsValid() {
+		return false, ctx
+	}
+	var src, protocol string
+	if inbound.Source.IsValid() {
+		src = inbound.Source.Address.String()
+	}
+	if content != nil {
+		protocol = content.Protocol
+	}
+	closer := func() {
+		common.Close(link.Writer)
+		common.Interrupt(link.Writer)
+		common.Interrupt(link.Reader)
+	}
+	return torrentguard.QuarantineGate(ctx, speedlimit.Username(inbound.User.Email), src,
+		target.Address.Family().IsIP(), int(target.Port), protocol, target.String(), closer)
+}
+
+// observeTorrentScore hands one new connection to torrentguard.ObserveConn
+// (Marzban patch): the target the client asked for, the sniffed domain and
+// protocol.
+func observeTorrentScore(ctx context.Context, ob *session.Outbound) {
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || inbound.User == nil || inbound.User.Email == "" {
+		return
+	}
+	target := ob.OriginalTarget
+	if !target.IsValid() {
+		return
+	}
+	c := torrentguard.Conn{
+		Username: speedlimit.Username(inbound.User.Email),
+		TCP:      target.Network == net.Network_TCP,
+		Port:     int(target.Port),
+	}
+	if inbound.Source.IsValid() {
+		c.SourceIP = inbound.Source.Address.String()
+	}
+	if target.Address.Family().IsIP() {
+		c.IP = target.Address.String()
+	} else {
+		c.Domain = target.Address.Domain()
+	}
+	if c.Domain == "" {
+		for _, t := range []net.Destination{ob.RouteTarget, ob.Target} {
+			if t.IsValid() && t.Address.Family().IsDomain() {
+				c.Domain = t.Address.Domain()
+				break
+			}
+		}
+	}
+	content := session.ContentFromContext(ctx)
+	if content == nil || !content.SniffingRequest.Enabled || content.SniffingRequest.MetadataOnly {
+		// nothing was sniffed: an unrecognised opening proves nothing
+		if c.Domain == "" {
+			return
+		}
+	} else {
+		c.Sniffed = true
+		c.Protocol = content.Protocol
+		c.BTKind = content.Attribute(btKindAttr)
+	}
+	torrentguard.ObserveConn(c)
 }
 
 func trackOnlineIP(ctx context.Context, sm *stats.Instance, email, ip string) {
@@ -267,7 +420,11 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	}
 
 	sniffingRequest := content.SniffingRequest
+	ctx = withTorrentGuard(ctx)
 	inbound, outbound := d.getLink(ctx)
+	if err := trackUserKill(ctx, inbound, outbound); err != nil {
+		return nil, err
+	}
 	if !sniffingRequest.Enabled {
 		go d.routedDispatch(ctx, outbound, destination)
 	} else {
@@ -279,6 +436,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 			result, err := d.sniff(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
 			if err == nil {
 				content.Protocol = result.Protocol()
+				setBTKind(content, result)
 			}
 			if err == nil && d.shouldOverride(ctx, result, sniffingRequest, destination) {
 				domain := result.Domain()
@@ -321,7 +479,11 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		content = new(session.Content)
 		ctx = session.ContextWithContent(ctx, content)
 	}
+	ctx = withTorrentGuard(ctx)
 	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
+	if err := trackUserKill(ctx, outbound); err != nil {
+		return err
+	}
 	sniffingRequest := content.SniffingRequest
 	if !sniffingRequest.Enabled {
 		d.routedDispatch(ctx, outbound, destination)
@@ -333,6 +495,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		result, err := d.sniff(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
 		if err == nil {
 			content.Protocol = result.Protocol()
+			setBTKind(content, result)
 		}
 		if err == nil && d.shouldOverride(ctx, result, sniffingRequest, destination) {
 			domain := result.Domain()
@@ -483,7 +646,65 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link, 
 				accessMessage.Detour = inTag + " >> " + tag
 			}
 		}
+		// Marzban patch: routeOnly-сниффинг меняет только цель маршрутизации —
+		// в журнал адрес соединения (часто IP), домен дописываем отдельно.
+		if rt := ob.RouteTarget; rt.IsValid() && rt.Address != nil && rt.Address.Family().IsDomain() &&
+			(ob.Target.Address == nil || rt.Address.String() != ob.Target.Address.String()) {
+			accessMessage.Sniffed = rt.Address.Domain()
+		}
 		log.Record(accessMessage)
+	}
+
+	// Marzban patch: a BitTorrent signature (handshake, DHT, uTP, tracker)
+	// is reported to the panel even when routing blackholes the connection —
+	// the client then falls back to encrypted peers and the block alone would
+	// stay invisible.
+	if content := session.ContentFromContext(ctx); content != nil && content.Protocol == "bittorrent" {
+		if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.User != nil && inbound.User.Email != "" {
+			var src string
+			if inbound.Source.IsValid() {
+				src = inbound.Source.Address.String()
+			}
+			torrentguard.ReportSignature(speedlimit.Username(inbound.User.Email), src,
+				content.Attribute(btKindAttr), destination.Address.String())
+		}
+	}
+
+	// Marzban patch: torrent score — indirect signs of an encrypted swarm
+	// (tracker domains behind TLS, MSE-shaped openings, fan-out to bare IPs
+	// on high ports), see common/torrentguard/score.go. Before the quarantine
+	// gate: refused connections are evidence too.
+	observeTorrentScore(ctx, ob)
+
+	// Marzban patch: torrent quarantine — a pair caught with a BitTorrent
+	// signature gets no connections to bare IPs on non-web ports for a while
+	// (encrypted peers), see common/torrentguard/quarantine.go.
+	var refuse bool
+	if refuse, ctx = refuseQuarantined(ctx, link, session.ContentFromContext(ctx)); refuse {
+		errors.LogInfo(ctx, "torrentguard: refusing connection to ", destination, " (quarantine)")
+		common.Close(link.Writer)
+		common.Interrupt(link.Reader)
+		return
+	}
+
+	// Marzban patch: torrentguard for outbounds other than freedom (freedom
+	// tracks itself) — e.g. a bridge entry node's VLESS relay. Destination is
+	// what the client asked for (IP for P2P peers), before any sniffing
+	// override; see common/torrentguard/deferred.go.
+	if tg := torrentguard.DeferredFromContext(ctx); tg != nil {
+		if u, ok := handler.(interface{ TorrentGuardUntracked() bool }); !ok || !u.TorrentGuardUntracked() {
+			if tg.ShouldDrop() {
+				errors.LogInfo(ctx, "torrentguard: refusing new connection to ", destination, " (enforced)")
+				common.Close(link.Writer)
+				common.Interrupt(link.Reader)
+				return
+			}
+			dest := destination
+			if ob.OriginalTarget.IsValid() {
+				dest = ob.OriginalTarget
+			}
+			tg.Activate(dest.Address.String())
+		}
 	}
 
 	handler.Dispatch(ctx, link)

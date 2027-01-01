@@ -738,11 +738,23 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writer buf.Wri
 	for {
 		if inbound.CanSpliceCopy == 1 {
 			errors.LogDebug(ctx, "CopyRawConn splice")
-			statWriter, _ := writer.(*buf.SizeStatWriter)
+			userCounter := UserStatCounter(writer)
 			//runtime.Gosched() // necessary
 			timer.SetTimeout(24 * time.Hour) // prevent leak, just in case
 			if inTimer := inbound.Timer; inTimer != nil {
 				inTimer.SetTimeout(24 * time.Hour)
+			}
+			// Marzban patch: limited/tracked users splice in metered chunks
+			// (see splice_meter.go); the meter accounts user stats itself.
+			if m := spliceMeterFrom(ctx); m != nil {
+				var rc, wc byteCounter
+				if readCounter != nil {
+					rc = readCounter
+				}
+				if writeCounter != nil {
+					wc = writeCounter
+				}
+				return meteredSplice(ctx, m, tc, readerConn, rc, wc)
 			}
 			// splice in chunks so stats move during the transfer, not only when it ends.
 			// net.TCPConn.ReadFrom still splices through an *io.LimitedReader.
@@ -754,8 +766,8 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writer buf.Wri
 				if writeCounter != nil {
 					writeCounter.Add(w) // inbound stats
 				}
-				if statWriter != nil {
-					statWriter.Counter.Add(w) // user stats
+				if userCounter != nil {
+					userCounter.Add(w) // user stats
 				}
 				if err != nil && errors.Cause(err) != io.EOF {
 					return err

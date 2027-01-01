@@ -21,6 +21,7 @@ import (
 	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
+	"github.com/xtls/xray-core/common/speedlimit"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/xudp"
 	"github.com/xtls/xray-core/core/runtime"
@@ -177,6 +178,13 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 	if !ob.Target.IsValid() {
 		return nil, nil, errors.New("target not specified")
 	}
+	// Marzban patch: per-user speed cap, see common/speedlimit. Needed here
+	// (not just proxy/freedom) because a bridge/relay hop (main node ->
+	// bridge node -> final node) chains a VLESS OUTBOUND on the entry node
+	// before ever reaching a "freedom" outbound on the final node — for
+	// that first hop, THIS is the actual byte-copy loop for the client's
+	// traffic, freedom.go's patch never runs on the entry node at all.
+	speedlimitInbound := session.InboundFromContext(ctx)
 
 	rec := h.server
 	var conn stat.Connection
@@ -385,11 +393,26 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 		clientReader := link.Reader
 		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
 
+		// Marzban patch: construct the rate-limited writer BEFORE the
+		// early-payload write below, not after it. Upstream wrote the first
+		// up-to-500ms chunk (VLESS-header camouflage timing) straight to the
+		// raw serverWriter, bypassing speedlimit entirely — harmless for a
+		// single connection, but every new stream on a relay hop gets its
+		// own free unlimited half-second burst, and a multi-connection
+		// client (e.g. a speed-test app opening several parallel uploads)
+		// can rack up a large aggregate overshoot from this alone. Confirmed
+		// live: nPerf app upload measured ~17x the configured per-user cap
+		// through a bridge relay inbound, while a single-connection browser
+		// upload stayed within the cap on the same inbound/limit.
+		limitedServerWriter := serverWriter
+		if speedlimitInbound != nil && speedlimitInbound.User != nil {
+			limitedServerWriter = speedlimit.LimitWriter(ctx, serverWriter, speedlimitInbound.User.Email, speedlimitInbound.Tag, true)
+		}
 		timeoutReader, ok := clientReader.(buf.TimeoutReader)
 		if ok {
 			multiBuffer, err1 := timeoutReader.ReadMultiBufferTimeout(time.Millisecond * 500)
 			if err1 == nil {
-				if err := serverWriter.WriteMultiBuffer(multiBuffer); err != nil {
+				if err := limitedServerWriter.WriteMultiBuffer(multiBuffer); err != nil {
 					return err // ...
 				}
 			} else if err1 != buf.ErrReadTimeout {
@@ -397,7 +420,7 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 			} else if requestAddons.Flow == vless.XRV {
 				mb := make(buf.MultiBuffer, 1)
 				errors.LogInfo(ctx, "Insert padding with empty content to camouflage VLESS header ", mb.Len())
-				if err := serverWriter.WriteMultiBuffer(mb); err != nil {
+				if err := limitedServerWriter.WriteMultiBuffer(mb); err != nil {
 					return err // ...
 				}
 			}
@@ -409,7 +432,7 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 			return errors.New("failed to write A request payload").Base(err)
 		}
 
-		err := buf.Copy(clientReader, serverWriter, buf.UpdateActivity(timer))
+		err := buf.Copy(clientReader, limitedServerWriter, buf.UpdateActivity(timer))
 		if err != nil {
 			return errors.New("failed to transfer request payload").Base(err)
 		}
@@ -425,11 +448,28 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 			return err
 		}
 
-		if requestAddons.Flow == vless.XRV && request.Command == protocol.RequestCommandTCP {
-			err = encoding.XtlsRead(serverReader, clientWriter, timer, conn, trafficState, false, ctx)
-		} else {
+		usedFastPath := false
+		if requestAddons.Flow == vless.XRV && request.Command == protocol.RequestCommandTCP && speedlimitInbound != nil && speedlimitInbound.User != nil {
+			// XtlsRead may switch to a splice-like path that bypasses
+			// LimitWriter. Permit it only when this exact user/tag/direction is
+			// effectively unlimited. A later config push that limits it closes conn so an
+			// already-open fast path cannot retain stale unlimited privileges.
+			if guard := speedlimit.AllowFastPath(speedlimitInbound.User.Email, speedlimitInbound.Tag, false); guard != nil {
+				stop, ok := guard.Activate(func() { _ = conn.Close() })
+				if ok {
+					defer stop()
+					err = encoding.XtlsRead(serverReader, clientWriter, timer, conn, trafficState, false, ctx)
+					usedFastPath = true
+				}
+			}
+		}
+		if !usedFastPath {
+			limitedClientWriter := clientWriter
+			if speedlimitInbound != nil && speedlimitInbound.User != nil {
+				limitedClientWriter = speedlimit.LimitWriter(ctx, clientWriter, speedlimitInbound.User.Email, speedlimitInbound.Tag, false)
+			}
 			// from serverReader.ReadMultiBuffer to clientWriter.WriteMultiBuffer
-			err = buf.Copy(serverReader, clientWriter, buf.UpdateActivity(timer))
+			err = buf.Copy(serverReader, limitedClientWriter, buf.UpdateActivity(timer))
 		}
 
 		if err != nil {

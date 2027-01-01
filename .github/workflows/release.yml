@@ -12,6 +12,8 @@ jobs:
   check-assets:
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name
+    permissions:
+      actions: write
     steps:
       - name: Restore Geodat Cache
         uses: actions/cache/restore@v6
@@ -78,24 +80,14 @@ jobs:
     permissions:
       contents: write
     strategy:
+      # Marzban patch: this fork only ever ships to Marzban-node's install.sh,
+      # which always pulls Xray-linux-64.zip — the full upstream platform
+      # matrix (windows/freebsd/openbsd/darwin/android/every linux arch) was
+      # building and uploading dozens of unused assets on every release.
       matrix:
-        # Include amd64 and arm64 on all platforms.
-        goos: [windows, freebsd, openbsd, linux, darwin, android]
-        goarch: [amd64, arm64]
+        goos: [linux]
+        goarch: [amd64]
         patch-assetname: [""]
-        include:
-          # BEGIN Linux specified
-          - goos: linux
-            goarch: ppc64
-          - goos: linux
-            goarch: ppc64le
-          - goos: linux
-            goarch: s390x
-          - goos: linux
-            goarch: riscv64
-          - goos: linux
-            goarch: loong64
-          # END Linux specified
       fail-fast: false
 
     runs-on: ubuntu-latest
